@@ -35,6 +35,40 @@ Keep artifacts on a trusted local filesystem. Checksums detect changes to
 linked files but provide no authentication if someone can rewrite the whole
 record. Evaluator isolation in this demo is an in-process interface boundary.
 
+## Import a Tau text export offline
+
+Use a monolithic Tau-Bench 2.0.0 `Results` JSON export from the English retail
+`text-v1` cell at commit `989d3285ae669e49503324bdb9981bf14fccedeb`. The importer
+requires explicitly allowlisted development task IDs and runs without Tau
+installed. Use `--source-kind synthetic` for fictional exports.
+Keep native datasets and results outside version control.
+
+```sh
+uv run --offline agentlens import-tau --source "local-results.json" --output artifacts/tau --source-kind native_export --task "development-task-id"
+uv run --offline agentlens inspect-tau --root artifacts/tau --import-id "id-from-import"
+uv run --offline agentlens inspect-tau --root artifacts/tau --import-id "id-from-import" --view harness --trace-id "uuid-from-import"
+```
+
+Use `--task` once for each authorized ID. The importer compares recorded
+benchmark metadata to the pinned cell and validates an optional
+`--expected-sha256` against the actual bytes. These checks establish consistency with the pin.
+Producer identity remains unverified. The operator declares the development scope and
+source kind. Use an export whose selected tasks all fit that scope. Older
+releases and voice or directory bundles are rejected. If the native evaluator
+mode is absent, it remains unknown.
+
+The output separates protected exact source bytes and native evaluations,
+analysis metadata with source pointers, and a payload-free harness view.
+Ambiguous tool links and missing execution, usage, or timing stay unknown.
+The importer uses immutable artifact writes and gives repeated native
+attempts stable identities. A changed record with the same native identity
+is refused. A retry needs a distinct native identity.
+
+The directory layout is a logical boundary on a trusted local filesystem.
+Do not share the import root with an untrusted harness. Mount only the
+approved observation view under a separate runtime identity when enforceable
+isolation is required. The structural harness view supports offline inspection.
+
 ## Validate
 
 ```sh

@@ -73,6 +73,9 @@ class ArtifactStore:
     def write_text(self, ref: str, text: str) -> str:
         return self._write(ref, text.encode("utf-8"))
 
+    def write_bytes(self, ref: str, data: bytes) -> str:
+        return self._write(ref, data)
+
     def read_json(self, ref: str) -> object:
         return json.loads(self.read_bytes(ref))
 
