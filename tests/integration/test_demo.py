@@ -3,8 +3,10 @@ from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
+from pytest import MonkeyPatch
 from typer.testing import CliRunner
 
+from agentlens import demo as demo_module
 from agentlens.artifacts import ArtifactStore
 from agentlens.cli import app
 
@@ -86,3 +88,47 @@ def test_invalid_output_has_a_nonzero_exit_status(tmp_path: Path) -> None:
     file = tmp_path / "file"
     file.touch()
     assert runner.invoke(app, ["demo", "--output", str(file)]).exit_code != 0
+
+
+def test_each_execution_can_be_regraded_without_the_agent(
+    tmp_path: Path,
+    monkeypatch: MonkeyPatch,
+) -> None:
+    result = runner.invoke(app, ["demo", "--output", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    (root,) = tmp_path.iterdir()
+    store = ArtifactStore(root)
+    report = _read(store.root / "reports/report.json")
+
+    def unexpected_execution(*args: object, **kwargs: object) -> None:
+        raise AssertionError("offline regrading must not run the agent")
+
+    monkeypatch.setattr(demo_module, "execute", unexpected_execution)
+    regraded = 0
+    for manifest_ref in report["runs"].values():
+        manifest = _read(store.root / manifest_ref)
+        prefix = Path(manifest_ref).parent.as_posix()
+        for trace_id in manifest["trace_ids"]:
+            trace_ref = f"{prefix}/normalized/{trace_id}.json"
+            outcome_ref = f"{prefix}/outcomes/{trace_id}.json"
+            trace = _read(store.root / trace_ref)
+            outcome = _read(store.root / outcome_ref)
+            evidence_ref = trace["grading_evidence"]["ref"]
+            assert outcome["grading_evidence"] == trace["grading_evidence"]
+            assert _read(store.root / evidence_ref)["trace_id"] == trace_id
+            recomputed = runner.invoke(
+                app,
+                [
+                    "regrade",
+                    "--root",
+                    str(root),
+                    "--trace",
+                    trace_ref,
+                    "--outcome",
+                    outcome_ref,
+                ],
+            )
+            assert recomputed.exit_code == 0, recomputed.output
+            assert json.loads(recomputed.output) == outcome
+            regraded += 1
+    assert regraded == 8

@@ -15,6 +15,21 @@ _PORTABLE_COMPONENT = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
 _DEVICE_NAME = re.compile(r"CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9]", re.IGNORECASE)
 
 
+def validate_reference(ref: str) -> str:
+    """Require a portable path relative to the artifact directory."""
+    if any(
+        len(part) > 255
+        or not _PORTABLE_COMPONENT.fullmatch(part)
+        or part.endswith(".")
+        or _DEVICE_NAME.fullmatch(part.split(".", 1)[0])
+        for part in ref.split("/")
+    ):
+        raise ValueError(
+            f"Invalid artifact reference {ref!r}: expected a portable relative POSIX path"
+        )
+    return ref
+
+
 def canonical_json(value: object) -> bytes:
     if isinstance(value, BaseModel):
         value = value.model_dump(mode="json", warnings="error")
@@ -59,7 +74,10 @@ class ArtifactStore:
         return self._write(ref, text.encode("utf-8"))
 
     def read_json(self, ref: str) -> object:
-        return json.loads(self._path(ref).read_bytes())
+        return json.loads(self.read_bytes(ref))
+
+    def read_bytes(self, ref: str) -> bytes:
+        return self._path(ref).read_bytes()
 
     @staticmethod
     def _reject_link(path: Path) -> None:
@@ -68,14 +86,7 @@ class ArtifactStore:
             raise ValueError(f"Artifact path uses a symbolic link or junction: {path}")
 
     def _path(self, ref: str) -> Path:
-        parts = ref.split("/")
-        if any(
-            not _PORTABLE_COMPONENT.fullmatch(part)
-            or part.endswith(".")
-            or _DEVICE_NAME.fullmatch(part.split(".", 1)[0])
-            for part in parts
-        ):
-            raise ValueError(f"Invalid artifact reference: {ref!r}")
+        parts = validate_reference(ref).split("/")
         path = self.root
         self._reject_link(path)
         for part in parts:

@@ -6,10 +6,16 @@ from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 
-from .analysis import Diagnosis, analyze, compare, comprehend
+from .analysis import (
+    Diagnosis,
+    analyze,
+    compare,
+    comprehend,
+    supports_prerequisite_read,
+)
 from .artifacts import ArtifactStore, canonical_json, content_digest
 from .fixture import TASKS, Scenario, execute
-from .grader import grade
+from .grader import capture_evidence, evidence_link, grade_evidence, regrade
 from .models import (
     Outcome,
     RawTrace,
@@ -40,7 +46,6 @@ class Attempt:
     outcome_ref: str
     diagnosis_ref: str
     side_effects: tuple[dict[str, object], ...]
-    initial_digest: str
 
 
 @dataclass(frozen=True)
@@ -97,11 +102,16 @@ class Demo:
             "source_digest": self.source_digest,
             "arms": dict(EXECUTION_CONFIG),
             "split_digest": self.split_digest,
-            "initial_states": {
-                scenario.task.task_key: scenario.initial_state_digest for scenario in TASKS
+            "task_conditions": {
+                scenario.task.task_key: {
+                    "task_input_digest": content_digest(asdict(scenario.request)),
+                    "initial_state_digest": scenario.initial_state_digest,
+                    "dataset_revision": scenario.task.revision,
+                }
+                for scenario in TASKS
             },
             "trials_per_task": 1,
-            "recovery_selection": "first independently failed baseline with a prerequisite diagnosis",
+            "recovery_selection": "first independently failed baseline with a supported prerequisite-read intervention",
             "evaluator_revision": "fixture-state-and-message@1",
             "limitations": LIMITATIONS,
         }
@@ -126,18 +136,24 @@ class Demo:
         attempts: dict[str, Attempt] = {}
         trace_ids = []
         total_calls = 0
+        parent_trace = self.load_trace(parent) if parent else None
         for task in tasks:
+            if parent_trace is not None:
+                parent_link = parent_trace.grading_evidence
+                if (
+                    parent_link is None
+                    or parent_trace.task_key != task.task.task_key
+                    or parent_link.task_input_digest != content_digest(asdict(task.request))
+                    or parent_link.initial_state_digest != task.initial_state_digest
+                ):
+                    raise ValueError("recovery must use the original task input and initial state")
             trace_id = uuid4()
             started_at = utc_now()
             execution = execute(task, variant)
             ended_at = utc_now()
-            parent_trace = self.load_trace(parent) if parent else None
-            if parent_trace and (
-                parent_trace.task_key != task.task.task_key
-                or parent is None
-                or parent.initial_digest != task.initial_state_digest
-            ):
-                raise ValueError("recovery must use the original task and initial state")
+            evidence = capture_evidence(execution, task.task, trace_id)
+            link = evidence_link(evidence, f"{run_dir}/grading/{trace_id}.json")
+            self.write(link.ref, evidence)
             raw_ref = f"{run_dir}/raw/{trace_id}.json"
             raw = RawTrace(
                 task=task.task,
@@ -146,17 +162,20 @@ class Demo:
                 variant=variant,
                 events=execution.events,
                 initial_state_digest=task.initial_state_digest,
+                final_state_digest=content_digest(
+                    [asdict(order) for order in execution.final_orders]
+                ),
                 parent_trace_id=parent_trace.trace_id if parent_trace else None,
                 started_at=started_at,
                 ended_at=ended_at,
             )
             self.write(raw_ref, raw)
-            trace = normalize(raw, raw_ref)
+            trace = normalize(raw, raw_ref, link)
             trace_ref = f"{run_dir}/normalized/{trace_id}.json"
             outcome_ref = f"{run_dir}/outcomes/{trace_id}.json"
             diagnosis_ref = f"analysis/diagnoses/{trace_id}.json"
             self.write(trace_ref, trace)
-            self.write(outcome_ref, grade(execution, trace_id))
+            self.write(outcome_ref, grade_evidence(evidence, link))
             self.write(diagnosis_ref, analyze(trace))
             effects: tuple[dict[str, object], ...] = tuple(
                 {"before": asdict(before), "after": asdict(after)}
@@ -165,15 +184,14 @@ class Demo:
                 )
                 if before != after
             )
-            attempts[task.task.task_key] = Attempt(
-                trace_ref, outcome_ref, diagnosis_ref, effects, task.initial_state_digest
-            )
+            attempts[task.task.task_key] = Attempt(trace_ref, outcome_ref, diagnosis_ref, effects)
             trace_ids.append(trace_id)
             total_calls += sum(event.event_type == "tool" for event in raw.events)
         manifest = RunManifest(
             experiment_id=self.experiment_id,
             run_id=run_id,
             variant=variant,
+            harness_config=EXECUTION_CONFIG[variant],
             harness_id=content_digest(
                 {
                     "source": self.source_digest,
@@ -212,13 +230,13 @@ class Demo:
         diagnosis = Diagnosis.model_validate_json(
             canonical_json(self.store.read_json(attempt.diagnosis_ref))
         )
-        return trace, outcome, diagnosis
+        return trace, regrade(self.store, trace, outcome), diagnosis
 
     def recover(self, baseline: Run) -> tuple[str, Run, Run]:
         for task in TASKS:
             origin = baseline.attempts[task.task.task_key]
             old_trace, old_outcome, diagnosis = self.load(origin)
-            if old_outcome.task_success is False and diagnosis.verdict == "fail":
+            if _matches_recovery_request(task, old_trace, old_outcome, diagnosis):
                 break
         else:
             raise ValueError("no failed prerequisite case for fixture recovery")
@@ -242,10 +260,14 @@ class Demo:
 
         def describe(attempt: Attempt) -> dict[str, object]:
             trace, outcome, report = self.load(attempt)
+            link = trace.grading_evidence
+            if link is None:
+                raise ValueError("recovery attempt is missing grading evidence")
             return {
                 "trace_id": str(trace.trace_id),
                 "trace_ref": attempt.trace_ref,
-                "initial_state_digest": attempt.initial_digest,
+                "initial_state_digest": link.initial_state_digest,
+                "grading_evidence_ref": link.ref,
                 "outcome_ref": attempt.outcome_ref,
                 "task_success": outcome.task_success,
                 "constraint_verdict": report.verdict,
@@ -279,17 +301,22 @@ class Demo:
         return recovery_ref, retry, targeted
 
 
-def _comparison_inputs(manifest: RunManifest) -> dict[str, object]:
-    return manifest.model_dump(
-        exclude={
-            "run_id",
-            "variant",
-            "harness_id",
-            "started_at",
-            "ended_at",
-            "trace_ids",
-            "usage",
-        }
+def _matches_recovery_request(
+    task: Scenario, trace: Trace, outcome: Outcome, diagnosis: Diagnosis
+) -> bool:
+    request = task.request
+    if (
+        outcome.task_success is not False
+        or request.route != "direct"
+        or not supports_prerequisite_read(trace, diagnosis)
+    ):
+        return False
+    return any(
+        span.span_id == diagnosis.critical_span_id
+        and span.event is not None
+        and (span.event.order_id, span.event.amount_cents)
+        == (request.order_id, request.amount_cents)
+        for span in trace.spans
     )
 
 
@@ -301,12 +328,15 @@ def run_demo(output: Path) -> Path:
     baseline = demo.run(Variant.BASELINE, TASKS)
     recovery_ref, retry, targeted = demo.recover(baseline)
     candidate = demo.run(Variant.CANDIDATE, TASKS)
-    if _comparison_inputs(baseline.manifest) != _comparison_inputs(candidate.manifest):
-        raise ValueError("baseline and candidate provenance do not match")
 
     baseline_rows = [demo.load(attempt) for attempt in baseline.attempts.values()]
     candidate_rows = [demo.load(attempt) for attempt in candidate.attempts.values()]
-    metrics = compare(baseline_rows, candidate_rows)
+    metrics = compare(
+        baseline_rows,
+        candidate_rows,
+        baseline_manifest=baseline.manifest,
+        candidate_manifest=candidate.manifest,
+    )
     demo.write(
         "analysis/comprehension.json",
         {

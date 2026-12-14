@@ -25,6 +25,7 @@ def test_json_is_canonical_and_round_trips(tmp_path: Path) -> None:
     assert raw == '{"a":"café","b":2}'.encode()
     assert store.write_json("run/record.json", record) == content_digest({"b": 2, "a": "café"})
     assert (tmp_path / "run" / "record.json").read_bytes() == raw
+    assert store.read_bytes("run/record.json") == raw
     assert Example.model_validate(store.read_json("run/record.json")) == record
     with pytest.raises(ValueError):
         store.write_json("run/invalid.json", {"value": float("nan")})
@@ -58,6 +59,7 @@ def test_append_only_idempotence_and_collision(tmp_path: Path) -> None:
         "COM1.txt",
         "file.",
         "file ",
+        "x" * 256,
         "",
     ],
 )
@@ -67,6 +69,8 @@ def test_rejects_nonportable_and_escaping_references(tmp_path: Path, ref: str) -
         store.write_json(ref, {})
     with pytest.raises(ValueError, match="Invalid artifact reference"):
         store.read_json(ref)
+    with pytest.raises(ValueError, match="Invalid artifact reference"):
+        store.read_bytes(ref)
     assert list(tmp_path.iterdir()) == []
 
 

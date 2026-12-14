@@ -16,6 +16,25 @@ Open the printed Markdown report. Its adjacent JSON report links the run manifes
 
 The cases and all refund operations are fictional. The report gives independent state-and-response grades and separate prerequisite verdicts. The demo measures fixture outcomes and tool calls. It does not estimate model cost or real-world agent performance.
 
+## Recompute an independent grade
+
+Open the recovery record linked from the Markdown report and copy an attempt's
+`trace_ref` and `outcome_ref`. Use the generated `fixture-…` directory as the root.
+
+```sh
+uv run --offline agentlens regrade --root "fixture-directory" --trace "trace-ref" --outcome "outcome-ref"
+```
+
+The command uses the recorded task input, initial and final ledger, and final
+response without running the agent. It verifies the evidence against its
+recorded digest and rejects inconsistencies with the execution record or the
+supplied outcome. The grading snapshots are evaluator output. The simulated
+agent receives only its public request and observations returned by its tools.
+
+Keep artifacts on a trusted local filesystem. Checksums detect changes to
+linked files but provide no authentication if someone can rewrite the whole
+record. Evaluator isolation in this demo is an in-process interface boundary.
+
 ## Validate
 
 ```sh
